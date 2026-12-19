@@ -6,10 +6,10 @@ import torch
 from ultralytics import YOLO
 import cv2
 import numpy as np
-from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException
+from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse,StreamingResponse
-from pro import Rules,fall_candidate,evidence,notify,ROOT
+from pro import ROOT, Rules, evidence, fall_candidate, notify, severity
 DB=Path(os.getenv('SENTINEL_DB',str(Path(__file__).with_name('incidents.db'))))
 MODEL=os.getenv('YOLO_MODEL','yolo11n.pt');DEVICE=os.getenv('YOLO_DEVICE','cpu')
 lock=threading.Lock();model=None;pose_model=None;safety_model=None;warnings=[]
@@ -29,11 +29,61 @@ async def lifespan(app):
     yield
 app=FastAPI(title='Sentinel AI V3',lifespan=lifespan)
 ORIGINS=[f'http://{host}:{port}' for host in ('localhost','127.0.0.1') for port in (5173,8000,8001,8002)]
-app.add_middleware(CORSMiddleware,allow_origins=ORIGINS,allow_methods=['GET'],allow_headers=['*'])
+app.add_middleware(CORSMiddleware,allow_origins=ORIGINS,allow_methods=['GET','POST'],allow_headers=['*'])
+ALERT_STATUS_COLUMNS = {
+    "status": "TEXT NOT NULL DEFAULT 'open'",
+    "severity": "TEXT NOT NULL DEFAULT 'advisory'",
+    "acknowledged_at": "REAL",
+    "resolved_at": "REAL",
+}
+
+
 def connect():
-    db=sqlite3.connect(DB,timeout=10);db.row_factory=sqlite3.Row
-    db.execute('CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY,timestamp REAL,label TEXT,confidence REAL,track_id INTEGER)')
-    db.execute('CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY,timestamp REAL,kind TEXT,confidence REAL,evidence TEXT)');db.commit();return db
+    db = sqlite3.connect(DB, timeout=10)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS incidents (
+                id INTEGER PRIMARY KEY, timestamp REAL, label TEXT,
+                confidence REAL, track_id INTEGER
+            )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY, timestamp REAL, kind TEXT,
+                confidence REAL, evidence TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                severity TEXT NOT NULL DEFAULT 'advisory',
+                acknowledged_at REAL, resolved_at REAL
+            )"""
+        )
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
+        if ALERT_STATUS_COLUMNS.keys() - columns:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
+                for name, definition in ALERT_STATUS_COLUMNS.items():
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE alerts ADD COLUMN {name} {definition}")
+                if "severity" not in columns:
+                    kinds = db.execute("SELECT DISTINCT kind FROM alerts").fetchall()
+                    db.executemany(
+                        "UPDATE alerts SET severity = ? WHERE kind = ?",
+                        [(severity(row["kind"]), row["kind"]) for row in kinds],
+                    )
+        return db
+    except sqlite3.Error:
+        db.close()
+        raise
+
+
+def origin_allowed(connection: Request | WebSocket) -> bool:
+    origin = connection.headers.get("origin")
+    url = connection.url
+    scheme = {"ws": "http", "wss": "https"}.get(url.scheme, url.scheme)
+    return origin is None or origin == f"{scheme}://{url.netloc}" or origin in ORIGINS
+
+
 class Tracker:
     def __init__(self):self.previous={};self.next_id=1;self.last={};self.history=deque(maxlen=100)
     def update(self,boxes):
@@ -77,14 +127,38 @@ def detect(data,tracker,rules,zone,advanced=True):
             except Exception as e:warnings.append('Pose inference disabled: '+str(e));pose_model=None;traceback.print_exc()
     events=[]
     if advanced:
-        for kind,o in rules.evaluate(objects,w,h,zone):
+        for kind, obj in rules.evaluate(objects, w, h, zone):
             try:
-                name=evidence(frame);event={'kind':kind,'timestamp':time.time(),'confidence':o['confidence'],'evidence':name}
-                with closing(connect()) as db:
-                    db.execute('INSERT INTO alerts(timestamp,kind,confidence,evidence) VALUES(?,?,?,?)',(event['timestamp'],kind,event['confidence'],name));db.commit()
-                events.append(event);notify(event)
-            except Exception:traceback.print_exc()
+                event = record_alert(frame, kind, obj["confidence"])
+                events.append(event)
+                notify(event)
+            except Exception:
+                traceback.print_exc()
     return {'width':w,'height':h,'detections':objects,'counts':dict(Counter(o['label'] for o in objects)),'alerts':events,'heatmap':rules.heat.tolist(),'zone':zone,'entries':rules.entries,'exits':rules.exits,'history':list(tracker.history),'warnings':warnings[-5:],'inference_ms':round((time.perf_counter()-start)*1000,1)}
+def record_alert(frame, kind, confidence):
+    name = evidence(frame)
+    event = {
+        "timestamp": time.time(),
+        "kind": kind,
+        "confidence": confidence,
+        "evidence": name,
+        "severity": severity(kind),
+        "status": "open",
+    }
+    try:
+        with closing(connect()) as db, db:
+            cursor = db.execute(
+                """INSERT INTO alerts (timestamp, kind, confidence, evidence, severity, status)
+                   VALUES (:timestamp, :kind, :confidence, :evidence, :severity, :status)""",
+                event,
+            )
+            event["id"] = cursor.lastrowid
+    except sqlite3.Error:
+        (ROOT / name).unlink(missing_ok=True)
+        raise
+    return event
+
+
 @app.get('/health')
 def health():return {'status':'ok','model':MODEL,'loaded':model is not None,'pose_loaded':pose_model is not None,'safety_model_loaded':safety_model is not None,'warnings':warnings,'torch':torch.__version__}
 @app.get('/incidents')
@@ -93,12 +167,38 @@ def incidents():
 @app.get('/alerts')
 def alerts():
     with closing(connect()) as db:return [dict(r) for r in db.execute('SELECT * FROM alerts ORDER BY id DESC LIMIT 200')]
+@app.post("/alerts/{alert_id}/{action}")
+def update_alert(alert_id: int, action: str, request: Request):
+    if not origin_allowed(request):
+        raise HTTPException(403, "Origin is not allowed")
+    if action == "acknowledge":
+        before, after, column = "open", "acknowledged", "acknowledged_at"
+    elif action == "resolve":
+        before, after, column = "acknowledged", "resolved", "resolved_at"
+    else:
+        raise HTTPException(400, "Invalid incident action")
+
+    with closing(connect()) as db, db:
+        db.execute(
+            f"UPDATE alerts SET status = ?, {column} = ? WHERE id = ? AND status = ?",
+            (after, time.time(), alert_id, before),
+        )
+        row = db.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Incident not found")
+        if row["status"] != after:
+            raise HTTPException(409, f"Cannot {action} an incident with status {row['status']}")
+        return dict(row)
+
+
 @app.get('/evidence/{name}')
 def get_evidence(name:str):
     if not re.fullmatch(r'[a-f0-9]{32}\.jpg',name) or not (ROOT/name).is_file():raise HTTPException(404)
     return FileResponse(ROOT/name,media_type='image/jpeg')
 async def serve(ws,advanced):
-    if ws.headers.get('origin') not in [None,*ORIGINS]:await ws.close(code=1008);return
+    if not origin_allowed(ws):
+        await ws.close(code=1008)
+        return
     await ws.accept();tracker=Tracker();rules=Rules();zone=None
     try:
         while True:
@@ -122,7 +222,7 @@ async def pro_stream(ws:WebSocket):await serve(ws,True)
 def dashboard():return FileResponse(Path(__file__).resolve().parent.parent/'index.html')
 @app.get('/v3/report.csv')
 def report_csv():
-    out=io.StringIO();writer=csv.DictWriter(out,fieldnames=['id','timestamp','kind','confidence','evidence']);writer.writeheader();writer.writerows(alerts());return StreamingResponse(iter([out.getvalue()]),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=sentinel-alerts.csv'})
+    out=io.StringIO();writer=csv.DictWriter(out,fieldnames=['id','timestamp','kind','confidence','evidence','status','severity','acknowledged_at','resolved_at']);writer.writeheader();writer.writerows(alerts());return StreamingResponse(iter([out.getvalue()]),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=sentinel-alerts.csv'})
 @app.get('/v3/summary')
 def summary():
     rows=alerts();return {'recent_alerts':len(rows),'by_kind':dict(Counter(r['kind'] for r in rows)),'model_loaded':model is not None,'scope':'latest 200 alerts'}
