@@ -1,0 +1,40 @@
+FROM node:24-bookworm-slim AS blob-sdk
+WORKDIR /opt/sentinel/backend
+COPY backend/package.json backend/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
+FROM python:3.12-slim-bookworm
+WORKDIR /opt/sentinel
+ENV PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.txt backend/requirements.txt
+RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+        torch==2.16.0+cpu torchvision==0.29.2+cpu \
+    && python -m pip install --no-cache-dir -r backend/requirements.txt
+
+RUN mkdir -p /opt/sentinel/models \
+    && cd /opt/sentinel/models \
+    && python -c "from ultralytics.utils.downloads import attempt_download_asset; attempt_download_asset('yolo11n.pt'); attempt_download_asset('yolo11n-pose.pt')" \
+    && test -s yolo11n.pt \
+    && test -s yolo11n-pose.pt
+
+COPY --from=blob-sdk /usr/local/bin/node /usr/local/bin/node
+COPY --from=blob-sdk /opt/sentinel/backend/node_modules backend/node_modules
+COPY backend/app.py backend/pro.py backend/cloud_history.py backend/operator_access.py backend/blob-store.mjs backend/
+COPY index.html .
+ENV YOLO_CONFIG_DIR=/tmp/sentinel-config \
+    YOLO_MODEL=/opt/sentinel/models/yolo11n.pt \
+    POSE_MODEL=/opt/sentinel/models/yolo11n-pose.pt \
+    ENABLE_POSE=1 \
+    SENTINEL_STORAGE=cloud \
+    SENTINEL_DATA=/tmp/sentinel/evidence \
+    SENTINEL_DB=/tmp/sentinel/incidents.db
+
+EXPOSE 80
+CMD ["python", "-m", "uvicorn", "app:app", "--app-dir", "backend", "--host", "0.0.0.0", "--port", "80", "--proxy-headers", "--forwarded-allow-ips", "*", "--ws-max-size", "2097152"]

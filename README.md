@@ -39,10 +39,12 @@ Set these environment variables in the server process before startup.
 
 ## Hosted dashboard
 
-The dashboard expects the FastAPI service on its own origin. A static upload of `index.html` can display the interface. Live monitoring also needs the `/health` and `/alerts` API routes and the `/pro/ws` WebSocket endpoint. Keep incident data behind access controls and use durable storage for deployments that retain records.
+The Vercel Container preset builds `Dockerfile.vercel` from the repository root. FastAPI serves the dashboard, reports, and the `/pro/ws` camera connection over the same HTTPS origin. The container includes CPU-only PyTorch and the two default YOLO models.
+
+Hosted operators sign in with `SENTINEL_ACCESS_CODE` from the project's Vercel environment settings. Keep `SENTINEL_SESSION_KEY` server-side. Configure a private Vercel Blob store with its project environment credentials and separate `SENTINEL_STORAGE_PREFIX` values for preview and production. Both the incident database and evidence snapshots are stored in that private store. New hosted incidents are shared across signed-in devices. Local installation records stay on the machine that captured them.
 
 ## Verification
 
-Run `python -m pytest -q` from `backend/` with the project environment active. The tests cover safety rules, evidence writing, the dashboard route, legacy incident migration and incident status updates.
+Run `python -m pytest -q` from `backend/` with the project environment active. The tests cover safety rules, evidence writing, legacy incident migration, shared storage conflicts and operator access over HTTP and WebSocket.
 
 The fall and injury workflows flag observable patterns for human review. Evidence may include people visible to the camera. Use authorized cameras and keep credentials, evidence, model weights and local databases out of Git.

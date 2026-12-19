@@ -2,13 +2,15 @@ import os,asyncio,time,sqlite3,threading,traceback,json,csv,io,re
 from pathlib import Path
 from collections import Counter,deque
 from contextlib import closing,asynccontextmanager
+from uuid import uuid4
 import torch
 from ultralytics import YOLO
 import cv2
 import numpy as np
 from fastapi import FastAPI,WebSocket,WebSocketDisconnect,HTTPException,Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse,StreamingResponse
+from fastapi.responses import FileResponse,JSONResponse,Response,StreamingResponse
+from cloud_history import CloudHistory, CloudStorageError
 from pro import ROOT, Rules, evidence, fall_candidate, notify, severity
 DB=Path(os.getenv('SENTINEL_DB',str(Path(__file__).with_name('incidents.db'))))
 MODEL=os.getenv('YOLO_MODEL','yolo11n.pt');DEVICE=os.getenv('YOLO_DEVICE','cpu')
@@ -16,6 +18,8 @@ lock=threading.Lock();model=None;pose_model=None;safety_model=None;warnings=[]
 @asynccontextmanager
 async def lifespan(app):
     global model,pose_model,safety_model
+    if shared_history is not None:
+        await asyncio.to_thread(shared_history.ensure_ready)
     blank=np.zeros((480,640,3),np.uint8)
     model=YOLO(MODEL);model.predict(blank,device=DEVICE,verbose=False)
     print('OBJECT DETECTION READY',flush=True)
@@ -29,6 +33,10 @@ async def lifespan(app):
     yield
 app=FastAPI(title='Sentinel AI V3',lifespan=lifespan)
 ORIGINS=[f'http://{host}:{port}' for host in ('localhost','127.0.0.1') for port in (5173,8000,8001,8002)]
+for name in ("VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+    hostname = os.getenv(name, "")
+    if re.fullmatch(r"[a-zA-Z0-9.-]+\.vercel\.app", hostname):
+        ORIGINS.append(f"https://{hostname}")
 app.add_middleware(CORSMiddleware,allow_origins=ORIGINS,allow_methods=['GET','POST'],allow_headers=['*'])
 ALERT_STATUS_COLUMNS = {
     "status": "TEXT NOT NULL DEFAULT 'open'",
@@ -38,43 +46,65 @@ ALERT_STATUS_COLUMNS = {
 }
 
 
+def initialize_schema(db):
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS incidents (
+            id INTEGER PRIMARY KEY, timestamp REAL, label TEXT,
+            confidence REAL, track_id INTEGER
+        )"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS alerts (
+            id INTEGER PRIMARY KEY, timestamp REAL, kind TEXT,
+            confidence REAL, evidence TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            severity TEXT NOT NULL DEFAULT 'advisory',
+            acknowledged_at REAL, resolved_at REAL
+        )"""
+    )
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
+    if ALERT_STATUS_COLUMNS.keys() - columns:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
+            for name, definition in ALERT_STATUS_COLUMNS.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE alerts ADD COLUMN {name} {definition}")
+            if "severity" not in columns:
+                kinds = db.execute("SELECT DISTINCT kind FROM alerts").fetchall()
+                db.executemany(
+                    "UPDATE alerts SET severity = ? WHERE kind = ?",
+                    [(severity(row["kind"]), row["kind"]) for row in kinds],
+                )
+
+
 def connect():
     db = sqlite3.connect(DB, timeout=10)
     db.row_factory = sqlite3.Row
     try:
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS incidents (
-                id INTEGER PRIMARY KEY, timestamp REAL, label TEXT,
-                confidence REAL, track_id INTEGER
-            )"""
-        )
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS alerts (
-                id INTEGER PRIMARY KEY, timestamp REAL, kind TEXT,
-                confidence REAL, evidence TEXT,
-                status TEXT NOT NULL DEFAULT 'open',
-                severity TEXT NOT NULL DEFAULT 'advisory',
-                acknowledged_at REAL, resolved_at REAL
-            )"""
-        )
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
-        if ALERT_STATUS_COLUMNS.keys() - columns:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                columns = {row["name"] for row in db.execute("PRAGMA table_info(alerts)")}
-                for name, definition in ALERT_STATUS_COLUMNS.items():
-                    if name not in columns:
-                        db.execute(f"ALTER TABLE alerts ADD COLUMN {name} {definition}")
-                if "severity" not in columns:
-                    kinds = db.execute("SELECT DISTINCT kind FROM alerts").fetchall()
-                    db.executemany(
-                        "UPDATE alerts SET severity = ? WHERE kind = ?",
-                        [(severity(row["kind"]), row["kind"]) for row in kinds],
-                    )
+        initialize_schema(db)
         return db
     except sqlite3.Error:
         db.close()
         raise
+
+
+storage = os.getenv("SENTINEL_STORAGE", "local")
+shared_history = None
+if storage == "cloud":
+    shared_history = CloudHistory(os.environ["SENTINEL_STORAGE_PREFIX"], initialize_schema)
+
+
+def history_query(operation, *, write=False):
+    if shared_history is not None:
+        return shared_history.query(operation, write=write)
+    with closing(connect()) as db, db:
+        return operation(db)
+
+
+@app.exception_handler(CloudStorageError)
+async def storage_unavailable(request, error):
+    return JSONResponse({"detail": str(error)}, status_code=503)
 
 
 def origin_allowed(connection: Request | WebSocket) -> bool:
@@ -84,10 +114,17 @@ def origin_allowed(connection: Request | WebSocket) -> bool:
     return origin is None or origin == f"{scheme}://{url.netloc}" or origin in ORIGINS
 
 
+if shared_history is not None:
+    from operator_access import install_operator_access
+
+    install_operator_access(app, origin_allowed)
+
+
 class Tracker:
     def __init__(self):self.previous={};self.next_id=1;self.last={};self.history=deque(maxlen=100)
     def update(self,boxes):
         now=time.monotonic();used=set();current={}
+        observations = []
         for b in boxes:
             x,y,X,Y=b['box'];center=((x+X)/2,(y+Y)/2)
             candidates=[((center[0]-p[1][0])**2+(center[1]-p[1][1])**2,i) for i,p in self.previous.items() if i not in used and p[0]==b['label'] and now-p[2]<3]
@@ -97,9 +134,16 @@ class Tracker:
                 self.history.appendleft({'label':b['label'],'track_id':i,'timestamp':time.time()})
             used.add(i);current[i]=(b['label'],center,now);b['track_id']=i
             if now-self.last.get(b['label'],-1000)>30:
-                with closing(connect()) as db:
-                    db.execute('INSERT INTO incidents(timestamp,label,confidence,track_id) VALUES(?,?,?,?)',(time.time(),b['label'],b['confidence'],i));db.commit()
+                observations.append((time.time(), b['label'], b['confidence'], i))
                 self.last[b['label']]=now
+        if observations:
+            try:
+                history_query(lambda db: db.executemany(
+                    'INSERT INTO incidents(timestamp,label,confidence,track_id) VALUES(?,?,?,?)',
+                    observations,
+                ), write=True)
+            except CloudStorageError:
+                traceback.print_exc()
         self.previous={i:p for i,p in self.previous.items() if now-p[2]<3};self.previous.update(current);return boxes
 def boxes_from(r):
     return [{'label':r.names[int(b.cls.item())],'confidence':float(b.conf.item()),'box':b.xyxy[0].tolist()} for b in r.boxes]
@@ -114,7 +158,6 @@ def detect(data,tracker,rules,zone,advanced=True):
         if advanced and safety_model is not None:
             try:objects.extend(boxes_from(safety_model.predict(frame,conf=.5,device=DEVICE,verbose=False)[0]))
             except Exception as e:warnings.append('Safety inference disabled: '+str(e));safety_model=None;traceback.print_exc()
-        objects=tracker.update(objects)
         if advanced and pose_model is not None:
             try:
                 p=pose_model.predict(frame,conf=.45,device=DEVICE,verbose=False)[0]
@@ -125,6 +168,7 @@ def detect(data,tracker,rules,zone,advanced=True):
                         if matches:
                             o=min(matches,key=lambda o:abs((o['box'][0]+o['box'][2])/2-cx));o['pose']=k.tolist();o['fall_candidate']=fall_candidate(k)
             except Exception as e:warnings.append('Pose inference disabled: '+str(e));pose_model=None;traceback.print_exc()
+    objects = tracker.update(objects)
     events=[]
     if advanced:
         for kind, obj in rules.evaluate(objects, w, h, zone):
@@ -136,7 +180,14 @@ def detect(data,tracker,rules,zone,advanced=True):
                 traceback.print_exc()
     return {'width':w,'height':h,'detections':objects,'counts':dict(Counter(o['label'] for o in objects)),'alerts':events,'heatmap':rules.heat.tolist(),'zone':zone,'entries':rules.entries,'exits':rules.exits,'history':list(tracker.history),'warnings':warnings[-5:],'inference_ms':round((time.perf_counter()-start)*1000,1)}
 def record_alert(frame, kind, confidence):
-    name = evidence(frame)
+    if shared_history is None:
+        name = evidence(frame)
+    else:
+        name = uuid4().hex + ".jpg"
+        encoded, photo = cv2.imencode(".jpg", frame)
+        if not encoded:
+            raise OSError("Evidence image encoding failed")
+        shared_history.save_evidence(name, photo.tobytes())
     event = {
         "timestamp": time.time(),
         "kind": kind,
@@ -145,28 +196,30 @@ def record_alert(frame, kind, confidence):
         "severity": severity(kind),
         "status": "open",
     }
+    def insert(db):
+        return db.execute(
+            """INSERT INTO alerts (timestamp, kind, confidence, evidence, severity, status)
+               VALUES (:timestamp, :kind, :confidence, :evidence, :severity, :status)""",
+            event,
+        ).lastrowid
+
     try:
-        with closing(connect()) as db, db:
-            cursor = db.execute(
-                """INSERT INTO alerts (timestamp, kind, confidence, evidence, severity, status)
-                   VALUES (:timestamp, :kind, :confidence, :evidence, :severity, :status)""",
-                event,
-            )
-            event["id"] = cursor.lastrowid
+        event["id"] = history_query(insert, write=True)
     except sqlite3.Error:
-        (ROOT / name).unlink(missing_ok=True)
+        if shared_history is None:
+            (ROOT / name).unlink(missing_ok=True)
         raise
     return event
 
 
 @app.get('/health')
-def health():return {'status':'ok','model':MODEL,'loaded':model is not None,'pose_loaded':pose_model is not None,'safety_model_loaded':safety_model is not None,'warnings':warnings,'torch':torch.__version__}
+def health():return {'status':'ok','model':Path(MODEL).name,'loaded':model is not None,'pose_loaded':pose_model is not None,'safety_model_loaded':safety_model is not None,'warnings':warnings,'torch':torch.__version__,'storage':storage}
 @app.get('/incidents')
 def incidents():
-    with closing(connect()) as db:return [dict(r) for r in db.execute('SELECT * FROM incidents ORDER BY id DESC LIMIT 100')]
+    return history_query(lambda db: [dict(r) for r in db.execute('SELECT * FROM incidents ORDER BY id DESC LIMIT 100')])
 @app.get('/alerts')
 def alerts():
-    with closing(connect()) as db:return [dict(r) for r in db.execute('SELECT * FROM alerts ORDER BY id DESC LIMIT 200')]
+    return history_query(lambda db: [dict(r) for r in db.execute('SELECT * FROM alerts ORDER BY id DESC LIMIT 200')])
 @app.post("/alerts/{alert_id}/{action}")
 def update_alert(alert_id: int, action: str, request: Request):
     if not origin_allowed(request):
@@ -178,7 +231,7 @@ def update_alert(alert_id: int, action: str, request: Request):
     else:
         raise HTTPException(400, "Invalid incident action")
 
-    with closing(connect()) as db, db:
+    def transition(db):
         db.execute(
             f"UPDATE alerts SET status = ?, {column} = ? WHERE id = ? AND status = ?",
             (after, time.time(), alert_id, before),
@@ -190,10 +243,20 @@ def update_alert(alert_id: int, action: str, request: Request):
             raise HTTPException(409, f"Cannot {action} an incident with status {row['status']}")
         return dict(row)
 
+    return history_query(transition, write=True)
+
 
 @app.get('/evidence/{name}')
 def get_evidence(name:str):
-    if not re.fullmatch(r'[a-f0-9]{32}\.jpg',name) or not (ROOT/name).is_file():raise HTTPException(404)
+    if not re.fullmatch(r'[a-f0-9]{32}\.jpg', name):
+        raise HTTPException(404)
+    if shared_history is not None:
+        photo = shared_history.read_evidence(name)
+        if photo is None:
+            raise HTTPException(404)
+        return Response(photo, media_type='image/jpeg', headers={'Cache-Control': 'private, no-store'})
+    if not (ROOT/name).is_file():
+        raise HTTPException(404)
     return FileResponse(ROOT/name,media_type='image/jpeg')
 async def serve(ws,advanced):
     if not origin_allowed(ws):
